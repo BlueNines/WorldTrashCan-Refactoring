@@ -301,6 +301,37 @@ public final class BukkitCurrentConfigUpdaterTest {
         assertEquals(0, backups().length);
     }
 
+    /** 老文件仅补显示门槛，注释、原格式和 CRLF 逐字保留，重复执行不产生第二份备份。 */
+    @Test
+    public void stackingUpgradeIsConservative() throws Exception {
+        File file = folder.newFile("item-stacking.yml");
+        String old = "# 原注释\r\nenabled: true\r\ndisplay:\r\n  custom-name:\r\n"
+                + "    format: '&a数量 {amount}' # 原格式\r\nitems:\r\n  STONE:\r\n    enabled: false\r\n";
+        Files.write(file.toPath(), old.getBytes(UTF8));
+        assertTrue(BukkitCurrentConfigUpdater.updateStackingFile(file, LOGGER));
+        String updated = read(file);
+        assertTrue(updated.contains("    format: '&a数量 {amount}' # 原格式\r\n"));
+        assertEquals(2, load(file).getInt("display.custom-name.minimum-amount"));
+        assertFalse(load(file).getBoolean("items.STONE.enabled"));
+        assertFalse(BukkitCurrentConfigUpdater.updateStackingFile(file, LOGGER));
+        assertEquals(updated, read(file));
+        assertEquals(old, read(singleBackup()));
+    }
+
+    /** 已配置的门槛不能覆盖，未来结构不能降级。 */
+    @Test
+    public void stackingUpgradeRespectsExistingValuesAndFutureVersions() throws Exception {
+        File file = folder.newFile("item-stacking.yml");
+        Files.write(file.toPath(), "display:\n  custom-name:\n    minimum-amount: 65\n".getBytes(UTF8));
+        assertTrue(BukkitCurrentConfigUpdater.updateStackingFile(file, LOGGER));
+        assertEquals(65, load(file).getInt("display.custom-name.minimum-amount"));
+        String newer = "config-schema-version: 99\n";
+        Files.write(file.toPath(), newer.getBytes(UTF8));
+        assertFalse(BukkitCurrentConfigUpdater.updateStackingFile(file, LOGGER));
+        assertEquals(newer, read(file));
+        assertEquals(1, backups().length);
+    }
+
     /** 在临时目录写入 trash.yml。 */
     private File writeTrash(String text) throws IOException {
         File file = folder.newFile("trash.yml");

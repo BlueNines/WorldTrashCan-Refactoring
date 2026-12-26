@@ -3,6 +3,7 @@ package pixeltech.bluenine.blworldtrashcan.bukkit.config;
 import org.bukkit.configuration.ConfigurationSection;
 import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.plugin.java.JavaPlugin;
+import pixeltech.bluenine.blworldtrashcan.config.ItemStackingConfig;
 
 import java.io.File;
 import java.io.IOException;
@@ -35,6 +36,9 @@ public final class BukkitCurrentConfigUpdater {
     private static final int TRASH_SCHEMA_VERSION = 5;
     private static final String CLEANUP_FILE = "cleanup.yml";
     private static final int CLEANUP_SCHEMA_VERSION = 2;
+    private static final String STACKING_FILE = "item-stacking.yml";
+    private static final int STACKING_SCHEMA_VERSION = 1;
+    private static final String DISPLAY_MINIMUM_PATH = "display.custom-name.minimum-amount";
     private static final String NAMED_WHITELIST_PATH = "entities.named-whitelist";
     private static final String NAMED_BLACKLIST_PATH = "entities.named-blacklist";
     private static final String CUSTOM_ITEM_EXAMPLE_MARKER =
@@ -89,6 +93,7 @@ public final class BukkitCurrentConfigUpdater {
         if (!plugin.getConfig().getBoolean(UPDATE_ENABLED_PATH, false)) {
             reportPendingTrashUpdate();
             reportPendingCleanupUpdate();
+            checkStackingUpdate(false);
             return false;
         }
         boolean changed = false;
@@ -108,7 +113,90 @@ public final class BukkitCurrentConfigUpdater {
             plugin.getLogger().warning("[ConfigUpdate] cleanup.yml 更新失败，原文件保持不变: "
                     + exception.getMessage());
         }
-        return changed;
+        return checkStackingUpdate(true) || changed;
+    }
+
+    /** 关闭自动更新时只提示，保留原文件和旧配置的默认显示门槛。 */
+    private boolean checkStackingUpdate(boolean enabled) {
+        File file = new File(plugin.getDataFolder(), STACKING_FILE);
+        try {
+            if (enabled) {
+                return updateStackingFile(file, plugin.getLogger());
+            }
+            if (file.isFile() && readSchemaVersion(loadStrict(file)) < STACKING_SCHEMA_VERSION) {
+                plugin.getLogger().info("[ConfigUpdate] item-stacking.yml 可补充数量显示门槛，"
+                        + "如需自动备份并更新，请开启 config-update.enabled 后执行 /wtc reload。");
+            }
+        } catch (IOException exception) {
+            plugin.getLogger().warning("[ConfigUpdate] item-stacking.yml 保持不变: " + exception.getMessage());
+        }
+        return false;
+    }
+
+    /** 只添加结构版本和缺失的数量门槛，不改写已有模板、材质规则或用户注释。 */
+    static boolean updateStackingFile(File file, Logger logger) throws IOException {
+        if (!file.isFile()) {
+            return false;
+        }
+        YamlConfiguration before = loadStrict(file);
+        int schema = readSchemaVersion(before);
+        if (schema > STACKING_SCHEMA_VERSION) {
+            logger.warning("[ConfigUpdate] item-stacking.yml 结构版本过高，拒绝改写。");
+            return false;
+        }
+        if (schema == STACKING_SCHEMA_VERSION && before.contains(DISPLAY_MINIMUM_PATH)) {
+            return false;
+        }
+        String original = new String(Files.readAllBytes(file.toPath()), UTF8);
+        boolean bom = original.startsWith("\uFEFF");
+        String[] lines = (bom ? original.substring(1) : original).split("\\r?\\n", -1);
+        TextEdits edits = new TextEdits();
+        prepareSchemaEdit(lines, schema, STACKING_SCHEMA_VERSION, edits);
+        Map<String, Object> expected = leafValues(before);
+        expected.put(TRASH_SCHEMA_PATH, STACKING_SCHEMA_VERSION);
+        if (!before.contains(DISPLAY_MINIMUM_PATH) && findNodeRange(lines, DISPLAY_MINIMUM_PATH) == null) {
+            NodeRange display = findNodeRange(lines, "display");
+            NodeRange name = findNodeRange(lines, "display.custom-name");
+            List<String> additions = new ArrayList<>();
+            int at = lines.length;
+            String indent = "";
+            if (display == null) {
+                additions.add("display:");
+                indent = "  ";
+            } else {
+                at = display.contentEnd;
+                indent = spaces(findChildIndent(lines, display));
+            }
+            if (name == null) {
+                additions.add(indent + "custom-name:");
+                indent += "  ";
+            } else {
+                at = name.contentEnd;
+                indent = spaces(findChildIndent(lines, name));
+            }
+            additions.add(indent + "# 7.6.7 新增：单个掉落实体显示名称的最少件数，仅在显示开启时有效。");
+            additions.add(indent + "# 1 显示单件，2 默认，65 从 65 件开始；超出 1-2147483647 或非法时按 2。");
+            additions.add(indent + "minimum-amount: " + ItemStackingConfig.DEFAULT_DISPLAY_MINIMUM);
+            edits.addInsertion(at, additions);
+            expected.put(DISPLAY_MINIMUM_PATH, ItemStackingConfig.DEFAULT_DISPLAY_MINIMUM);
+        }
+        String updated = (bom ? "\uFEFF" : "") + applyTextEdits(lines, original.contains("\r\n") ? "\r\n" : "\n", edits);
+        if (original.equals(updated)) {
+            return false;
+        }
+        Path temporary = Files.createTempFile(file.toPath().getParent(), file.getName() + ".", ".update.tmp");
+        try {
+            Files.write(temporary, updated.getBytes(UTF8));
+            if (!expected.equals(leafValues(loadStrict(temporary.toFile())))) {
+                throw new IOException("更新将改变其它配置，已取消替换");
+            }
+            File backup = createVerifiedBackup(file);
+            replaceAtomically(temporary, file.toPath());
+            logger.info("[ConfigUpdate] 已更新 item-stacking.yml，备份: " + backup.getName());
+            return true;
+        } finally {
+            Files.deleteIfExists(temporary);
+        }
     }
 
     /** 自动更新关闭时提示仍在使用旧 Lore 节点的配置。 */

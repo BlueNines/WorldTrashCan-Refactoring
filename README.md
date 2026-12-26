@@ -142,7 +142,14 @@ personal-trash:
 ```yaml
 # item-stacking.yml
 enabled: true
+
+display:
+  custom-name:
+    enabled: true
+    minimum-amount: 2
 ```
+
+直接丢出一整组和逐个合并按同一规则显示。默认单件不显示，2 件起显示数量；改为 `1` 可显示单件，`65` 则从 65 件开始。门槛按每个掉落实体的实际件数计算，与材质的堆叠上限无关。缺失或非法值按 `2`。执行 `/wtc reload` 后按区块分批刷新。关闭 `display.custom-name.enabled` 只恢复原名称，不关闭堆叠。
 
 插件在启动时按 PDC、掉落物 owner、拾取、漏斗、合并、区块事件和调度 API 的实际能力决定是否启用，不读取服务端品牌名，也不硬编码 Minecraft 小版本。缺少实体 PDC 的运行时会明确拒绝；具备完整能力的运行时才会启用。1.12.2 属于前者，但插件不把这个结论写死成版本判断。检测到 RoseStacker、WildStacker、UltimateStacker 或 StackMob 时拒绝同时运行。
 
@@ -197,7 +204,7 @@ items:
 - 扫地把物品写入任意垃圾桶前后都会轻量核对掉落实体、材质和数量；若玩家恰好完成拾取、实体删除失败或数量已变化，本次垃圾桶写入会按追踪键回滚，避免背包与垃圾桶同时获得同一份物品。
 - 旧版配置会被识别并隔离到 `old-version-config`，不直接拿旧配置启动新版逻辑。
 - 默认配置缺失项会补回，并且默认配置项带有中文注释。
-- bStats 已内置，服主不需要额外开关；插件版本为 `7.6.6`。
+- bStats 已内置，服主不需要额外开关；插件版本为 `7.6.7`。
 
 ### 性能优化估算
 
@@ -341,10 +348,10 @@ API v3 是破坏式更新，不兼容尚未发布的旧 Audit API/Jar。安装 A
 
 ### 当前通用整包
 
-- 版本：`7.6.6`
+- 版本：`7.6.7`
 - 文件：`WorldListTrashCan-universal.jar`
-- 文件大小：`1006859` 字节
-- SHA-256：`03230FE1AF820E9081FD6F990773DD98690353547DB5F50AAEA3BCE663B75FFC`
+- 文件大小：`1010176` 字节
+- SHA-256：`4780E63E0730074007DF0AB63CD9FAC18F150F2A2F15459EFE8DAC208D321862`
 
 ## English
 
@@ -486,7 +493,14 @@ This is an experimental, opt-in feature. `item-stacking.yml` is the only configu
 ```yaml
 # item-stacking.yml
 enabled: true
+
+display:
+  custom-name:
+    enabled: true
+    minimum-amount: 2
 ```
+
+Whole-stack drops and merged drops use the same label threshold. The default hides single items and shows counts from 2 onward. Set `minimum-amount` to `1` to include singles or `65` to show only counts of 65 or more. The threshold uses the actual count per ground entity, independent of the material's stack limit. Missing or invalid values default to `2`. Run `/wtc reload` to refresh loaded chunks in batches. Disabling `display.custom-name.enabled` restores original names without disabling stacking.
 
 Startup checks the actual PDC, item-owner, pickup, hopper, merge, chunk-event, and scheduler APIs. It does not inspect server brand names or hard-code a Minecraft minor version. Runtimes without entity PDC are rejected; only runtimes that pass the complete capability probe are enabled. Minecraft 1.12.2 is one such rejected runtime, but this is not hard-coded as a version rule. RoseStacker, WildStacker, UltimateStacker, and StackMob are treated as conflicts.
 
@@ -540,7 +554,7 @@ Scheduled cleanup and `/wtc clear` messages in newly generated language files us
 - Player-drop ownership is stored on the dropped entity rather than inside the item stack, so normal item stacking is not affected.
 - Cleanup lightly rechecks the dropped entity, material, and amount around every trash destination write. If a player wins the pickup, entity removal fails, or the amount changes, the destination write is rolled back by its tracking key so the inventory and trash cannot both receive the same item.
 - Legacy configurations are detected and isolated in `old-version-config` instead of being used directly by the new implementation.
-- bStats is built in and has no plugin-level enable/disable switch; the plugin version is `7.6.6`.
+- bStats is built in and has no plugin-level enable/disable switch; the plugin version is `7.6.7`.
 
 ### Estimated performance improvements
 
@@ -684,7 +698,7 @@ API v3 is a breaking update and does not retain compatibility with the unpublish
 
 Final universal artifact information:
 
-- Version: `7.6.6`
+- Version: `7.6.7`
 - File: `WorldListTrashCan-universal.jar`
-- File size: `1006859` bytes
-- SHA-256: `03230FE1AF820E9081FD6F990773DD98690353547DB5F50AAEA3BCE663B75FFC`
+- File size: `1010176` bytes
+- SHA-256: `4780E63E0730074007DF0AB63CD9FAC18F150F2A2F15459EFE8DAC208D321862`

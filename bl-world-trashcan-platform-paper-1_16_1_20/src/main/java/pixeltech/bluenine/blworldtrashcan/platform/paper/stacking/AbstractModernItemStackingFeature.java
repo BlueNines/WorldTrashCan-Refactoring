@@ -407,10 +407,10 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
             event.setCancelled(true);
             return;
         }
-        int actual = getAmount(item);
-        if (!isManaged(item)) {
+        if (!hasLogicalAmount(item)) {
             return;
         }
+        int actual = getAmount(item);
         if (!(event.getEntity() instanceof Player)) {
             int physical = physicalAmount(item);
             if (actual <= physical) {
@@ -454,6 +454,7 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
         }
         PickupPreparation preparation = pendingPickups.get(itemId);
         if (preparation == null) {
+            refreshAfterNativePickup(item, event.isCancelled());
             return;
         }
         if (preparation.event == event) {
@@ -469,10 +470,10 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
             event.setCancelled(true);
             return;
         }
-        int actual = getAmount(item);
-        if (!isManaged(item)) {
+        if (!hasLogicalAmount(item)) {
             return;
         }
+        int actual = getAmount(item);
         if (!hasInventorySpace(event.getInventory(), item.getItemStack())) {
             event.setCancelled(true);
             return;
@@ -487,8 +488,17 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
     @EventHandler(priority = EventPriority.MONITOR)
     public final void onInventoryPickupMonitor(InventoryPickupItemEvent event) {
         PickupPreparation preparation = pendingPickups.get(event.getItem().getUniqueId());
-        if (preparation != null && preparation.event == event) {
+        if (preparation == null) {
+            refreshAfterNativePickup(event.getItem(), event.isCancelled());
+        } else if (preparation.event == event) {
             preparation.cancelled = event.isCancelled();
+        }
+    }
+
+    /** 原版拾取事件早于实际扣减，只排队，下一轮按地上真实余量刷新或还原名称。 */
+    private void refreshAfterNativePickup(Item item, boolean cancelled) {
+        if (!cancelled && item.getPersistentDataContainer().has(displayOwnedKey, PersistentDataType.BYTE)) {
+            enqueue(item, 0L);
         }
     }
 
@@ -551,7 +561,7 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
     protected abstract void stopProcessor();
 
     /** 提交一个区块到平台合法线程执行。 */
-    protected abstract boolean dispatchChunk(StackingChunkKey key, long deadlineNanos);
+    protected abstract boolean dispatchChunk(StackingChunkKey key, DirtyChunk work, long deadlineNanos);
 
     /** 在源掉落实体所属的合法线程中延迟执行拾取收尾。 */
     protected abstract boolean schedulePickupReconciliation(Item item, Runnable runnable, Runnable retired);
@@ -602,45 +612,45 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
             if (dirty.needsFollowUp(now)) {
                 enqueueDirty(entry.getKey(), dirty.followUp());
             }
-            if (dispatchChunk(entry.getKey(), deadline)) {
+            if (dispatchChunk(entry.getKey(), dirty, deadline)) {
                 dispatchedChunks.incrementAndGet();
                 dispatched++;
             }
         }
     }
 
-    /** 在合法线程处理单个已加载区块。 */
-    protected final void processChunk(World world, int chunkX, int chunkZ, boolean includeNeighbours,
-                                      long deadlineNanos) {
-        if (world == null || !world.isChunkLoaded(chunkX, chunkZ)) {
+    /** 只在合法线程读取本轮的实体数组；用完预算仅保留下标，不跨 tick 持有实体。 */
+    protected final void processChunk(World world, StackingChunkKey center, DirtyChunk work,
+                                      boolean includeNeighbours, long deadlineNanos) {
+        int x = center.getChunkX();
+        int z = center.getChunkZ();
+        if (world == null || !world.isChunkLoaded(x, z)) {
             return;
         }
-        StackingChunkKey center = new StackingChunkKey(world.getUID(), chunkX, chunkZ);
-        ItemCollection collection = collectItems(world, chunkX, chunkZ, includeNeighbours, deadlineNanos);
-        List<Item> items = collection.items;
         processRuns.incrementAndGet();
-        scannedItems.addAndGet(items.size());
-        boolean incompleteScan = !collection.centerComplete;
-        if (incompleteScan) {
-            enqueue(center, config.getProcessIntervalTicks());
+        ScanBatch batch = new ScanBatch(deadlineNanos);
+        Entity[] entities = world.getChunkAt(x, z).getEntities();
+        int start = work.offset < entities.length ? work.offset : 0;
+        int next = batch.scan(entities, start);
+        boolean managed = batch.managed || (start > 0 && work.managedBefore);
+        boolean incomplete = next < entities.length;
+        if (incomplete) {
+            long now = System.currentTimeMillis();
+            enqueueDirty(center, new DirtyChunk(now + config.getProcessIntervalTicks() * 50L,
+                    now + config.getQueueTtlSeconds() * 1000L, next, managed, work.rescan));
+        } else if (work.rescan) {
+            // 续扫期间又有生成、拾取或重载请求，前半段可能已变化。
+            enqueue(center, 0L);
         }
-        if (lifecycle.isDraining()) {
-            for (Item item : items) {
-                if (System.nanoTime() >= deadlineNanos) {
-                    enqueue(center, config.getProcessIntervalTicks());
-                    break;
-                }
-                drainItem(item);
-            }
-        } else if (!lifecycle.isMergeBlocked() && !lifecycle.isConflictBlocked()) {
-            mergeGroups(items, deadlineNanos);
-        }
-        rememberManagedItemChunks(items);
-        if (containsManagedInChunk(items, center) || incompleteScan) {
+        if (managed || incomplete || work.rescan) {
             rememberLogicalChunk(center);
         } else if (knownStackChunks.remove(center)) {
             queueStateSave();
         }
+        if (includeNeighbours && !incomplete && batch.hasBudget()) {
+            batch.scanNeighbours(world, x, z);
+        }
+        scannedItems.addAndGet(batch.count);
         clearInactiveStateIfPossible();
         completeDrainIfPossible();
     }
@@ -700,111 +710,121 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
                 .getBoolean("active", false);
     }
 
-    /** 收集中心区块或普通端相邻区块中的掉落物。 */
-    private ItemCollection collectItems(World world, int chunkX, int chunkZ, boolean neighbours,
-                                        long deadlineNanos) {
-        List<Item> result = new ArrayList<>();
-        boolean centerComplete = collectChunkItems(world, chunkX, chunkZ, result, deadlineNanos);
-        if (!neighbours || result.size() >= config.getMaxItemsPerChunk()) {
-            return new ItemCollection(result, centerComplete);
+    /** 单次处理共享空间网格；分组与名称刷新在同一遍完成，避免先收集就耗尽预算。 */
+    final class ScanBatch {
+        private final Map<MergeKey, Map<SpatialCell, Deque<Item>>> groups = new HashMap<>();
+        private final long deadline;
+        private int count;
+        private boolean managed;
+
+        /** 使用平台本次分配的时限。 */
+        ScanBatch(long deadline) {
+            this.deadline = deadline;
         }
-        for (int x = chunkX - 1; x <= chunkX + 1; x++) {
-            for (int z = chunkZ - 1; z <= chunkZ + 1; z++) {
-                if ((x == chunkX && z == chunkZ) || System.nanoTime() >= deadlineNanos
-                        || result.size() >= config.getMaxItemsPerChunk()) {
+
+        /** 数量和时间任一用尽就让出本轮。 */
+        private boolean hasBudget() {
+            return count < config.getMaxItemsPerChunk() && System.nanoTime() < deadline;
+        }
+
+        /** 返回下一个未检查的实体位置；下轮重新获取当前区块的实体数组。 */
+        int scan(Entity[] entities, int start) {
+            managed = false;
+            int index = start;
+            while (index < entities.length && hasBudget()) {
+                Entity entity = entities[index++];
+                if (!(entity instanceof Item)) {
                     continue;
                 }
-                if (!canReadChunk(world, x, z)) {
+                Item item = (Item) entity;
+                if (isPickupPending(item) || !usable(item)) {
                     continue;
                 }
-                collectChunkItems(world, x, z, result, deadlineNanos);
+                if (lifecycle.isDraining()) {
+                    if (!isManaged(item)) {
+                        continue;
+                    }
+                    drainItem(item);
+                } else if (!lifecycle.isMergeBlocked() && !lifecycle.isConflictBlocked()) {
+                    if (!materialPolicy.isEnabled(item.getItemStack().getType()) && !isManaged(item)) {
+                        continue;
+                    }
+                    mergeCandidate(item, groups, deadline);
+                }
+                count++;
+                // 合并移除来源时，较早扫过的目标可能刚获得管理标记，待已入队的复查确认。
+                managed |= !item.isValid() || isManaged(item);
             }
+            return index;
         }
-        return new ItemCollection(result, centerComplete);
-    }
 
-    /** 从单个已加载区块收集本轮可处理物品，并返回本次是否扫描完整。 */
-    private boolean collectChunkItems(World world, int chunkX, int chunkZ, List<Item> result,
-                                      long deadlineNanos) {
-        if (!world.isChunkLoaded(chunkX, chunkZ) || System.nanoTime() >= deadlineNanos) {
-            return false;
-        }
-        Entity[] entities = world.getChunkAt(chunkX, chunkZ).getEntities();
-        if (lifecycle.isDraining()) {
-            return collectEntityArray(entities, result, deadlineNanos, true);
-        }
-        return collectEntityArray(entities, result, deadlineNanos, false);
-    }
-
-    /** 按模式从实体数组抽取有效掉落物，并返回是否看完全部实体。 */
-    private boolean collectEntityArray(Entity[] entities, List<Item> result,
-                                       long deadlineNanos, boolean logicalOnly) {
-        for (Entity entity : entities) {
-            if (System.nanoTime() >= deadlineNanos || result.size() >= config.getMaxItemsPerChunk()) {
-                return false;
+        /** 仅用剩余预算处理本 region 能访问的已加载邻区块。 */
+        private void scanNeighbours(World world, int x, int z) {
+            for (int cx = x - 1; cx <= x + 1; cx++) {
+                for (int cz = z - 1; cz <= z + 1; cz++) {
+                    if (!hasBudget()) {
+                        return;
+                    }
+                    if ((cx == x && cz == z) || !canReadChunk(world, cx, cz) || !world.isChunkLoaded(cx, cz)) {
+                        continue;
+                    }
+                    scan(world.getChunkAt(cx, cz).getEntities(), 0);
+                    if (managed) {
+                        rememberLogicalChunk(new StackingChunkKey(world.getUID(), cx, cz));
+                    }
+                }
             }
-            if (!(entity instanceof Item)) {
-                continue;
-            }
-            Item item = (Item) entity;
-            if (isPickupPending(item) || !usable(item) || (logicalOnly && !isManaged(item))
-                    || (!logicalOnly && !isManaged(item)
-                    && !materialPolicy.isEnabled(item.getItemStack().getType()))) {
-                continue;
-            }
-            result.add(item);
         }
-        return true;
     }
 
     /** 使用物品身份、owner 和空间网格执行附近聚集。 */
-    private void mergeGroups(List<Item> items, long deadlineNanos) {
-        Map<MergeKey, Map<SpatialCell, Deque<Item>>> groups = new HashMap<>();
-        for (Item item : items) {
-            if (System.nanoTime() >= deadlineNanos) {
-                enqueue(item, config.getProcessIntervalTicks());
-                return;
+    private void mergeCandidate(Item item, Map<MergeKey, Map<SpatialCell, Deque<Item>>> groups, long deadlineNanos) {
+        if (isWorldTrashTransfer(item)) {
+            return;
+        }
+        if (rebalanceToMaterialPolicy(item)) {
+            return;
+        }
+        int waitTicks = remainingMergeDelayTicks(item);
+        if (waitTicks > 0) {
+            delayedItems.incrementAndGet();
+            enqueue(item, waitTicks);
+            return;
+        }
+        if (hasExternalEntityData(item)) {
+            if (isManaged(item)) {
+                updateDisplay(item, getAmount(item));
             }
-            if (isWorldTrashTransfer(item)) {
-                continue;
-            }
-            if (rebalanceToMaterialPolicy(item)) {
-                continue;
-            }
-            int waitTicks = remainingMergeDelayTicks(item);
-            if (waitTicks > 0) {
-                delayedItems.incrementAndGet();
-                enqueue(item, waitTicks);
-                continue;
-            }
-            refreshManagedDisplay(item);
-            if (hasExternalEntityData(item)) {
-                continue;
-            }
-            MergeKey key = MergeKey.from(item, trackedOwner(item), recoveryMetadata(item),
-                    originalDisplayName(item), originalDisplayVisible(item));
-            if (key == null) {
-                continue;
-            }
-            mergeCandidates.incrementAndGet();
-            Map<SpatialCell, Deque<Item>> cells = groups.get(key);
-            if (cells == null) {
-                cells = new HashMap<>();
-                groups.put(key, cells);
-            }
-            SpatialCell sourceCell = SpatialCell.from(item.getLocation(), config);
+            return;
+        }
+        MergeKey key = MergeKey.from(item, trackedOwner(item), recoveryMetadata(item),
+                originalDisplayName(item), originalDisplayVisible(item));
+        if (key == null) {
+            return;
+        }
+        mergeCandidates.incrementAndGet();
+        Map<SpatialCell, Deque<Item>> cells = groups.get(key);
+        if (cells == null) {
+            cells = new HashMap<>();
+            groups.put(key, cells);
+        }
+        SpatialCell sourceCell = SpatialCell.from(item.getLocation(), config);
+        if (!cells.isEmpty()) {
             mergeIntoNearbyTargets(item, sourceCell, cells, deadlineNanos);
-            if (!usable(item)) {
-                continue;
+        }
+        if (!usable(item)) {
+            return;
+        }
+        int amount = getAmount(item);
+        // 独立生成的整组也需要显示；已被合并消耗的来源不再写名称。
+        updateDisplay(item, amount);
+        if (amount < materialPolicy.maximumAmount(item.getItemStack().getType())) {
+            Deque<Item> targets = cells.get(sourceCell);
+            if (targets == null) {
+                targets = new ArrayDeque<>();
+                cells.put(sourceCell, targets);
             }
-            if (getAmount(item) < materialPolicy.maximumAmount(item.getItemStack().getType())) {
-                Deque<Item> targets = cells.get(sourceCell);
-                if (targets == null) {
-                    targets = new ArrayDeque<>();
-                    cells.put(sourceCell, targets);
-                }
-                targets.addLast(item);
-            }
+            targets.addLast(item);
         }
     }
 
@@ -1528,25 +1548,37 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
 
     /** 更新或恢复掉落物悬浮名称。 */
     private void updateDisplay(Item item, int actualAmount) {
-        if (!config.isDisplayNameEnabled() || actualAmount <= 1) {
-            restoreDisplay(item);
+        PersistentDataContainer pdc = item.getPersistentDataContainer();
+        boolean owned = pdc.has(displayOwnedKey, PersistentDataType.BYTE);
+        if (!config.isDisplayNameEnabled() || actualAmount < config.getDisplayMinimumAmount()) {
+            if (owned) {
+                restoreDisplay(item);
+            }
             return;
         }
-        PersistentDataContainer pdc = item.getPersistentDataContainer();
-        if (!pdc.has(displayOwnedKey, PersistentDataType.BYTE)) {
-            String original = item.getCustomName();
-            if (original != null) {
-                pdc.set(originalNameKey, PersistentDataType.STRING, original);
+        String current = item.getCustomName();
+        boolean visible = item.isCustomNameVisible();
+        if (!owned) {
+            if (current != null) {
+                pdc.set(originalNameKey, PersistentDataType.STRING, current);
             }
             pdc.set(originalVisibleKey, PersistentDataType.BYTE,
-                    Byte.valueOf(item.isCustomNameVisible() ? (byte) 1 : (byte) 0));
+                    Byte.valueOf(visible ? (byte) 1 : (byte) 0));
             pdc.set(displayOwnedKey, PersistentDataType.BYTE, Byte.valueOf((byte) 1));
+            if (!activeState) {
+                markActive(item);
+            }
         }
         String display = config.getDisplayNameFormat()
                 .replace("{name}", displayItemName(item.getItemStack()))
                 .replace("{amount}", String.valueOf(actualAmount));
-        item.setCustomName(RichTextRenderer.color(display));
-        item.setCustomNameVisible(true);
+        String rendered = RichTextRenderer.color(display);
+        if (!rendered.equals(current)) {
+            item.setCustomName(rendered);
+        }
+        if (!visible) {
+            item.setCustomNameVisible(true);
+        }
     }
 
     /** 恢复接管悬浮名称前的状态。 */
@@ -1565,13 +1597,6 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
         pdc.remove(displayOwnedKey);
         pdc.remove(originalNameKey);
         pdc.remove(originalVisibleKey);
-    }
-
-    /** 按重载后的显示配置刷新已有受管实体，不接管普通原版掉落物。 */
-    private void refreshManagedDisplay(Item item) {
-        if (isManaged(item)) {
-            updateDisplay(item, getAmount(item));
-        }
     }
 
     /** 返回物品用于悬浮名称的名称。 */
@@ -1826,35 +1851,12 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
         return false;
     }
 
-    /** 记录收集结果中每个受管理实体真实所在的区块。 */
-    private void rememberManagedItemChunks(List<Item> items) {
-        for (Item item : items) {
-            if (!usable(item) || !isManaged(item)) {
-                continue;
-            }
-            Location location = item.getLocation();
-            rememberLogicalChunk(new StackingChunkKey(item.getWorld().getUID(),
-                    location.getBlockX() >> 4, location.getBlockZ() >> 4));
-        }
+    /** 只有超出物理堆的数量需要接管拾取；单纯的名称标记不改变原版行为。 */
+    private boolean hasLogicalAmount(Item item) {
+        return item.getPersistentDataContainer().has(amountKey, PersistentDataType.INTEGER);
     }
 
-    /** 判断指定中心区块内是否仍有插件管理实体。 */
-    private boolean containsManagedInChunk(List<Item> items, StackingChunkKey key) {
-        for (Item item : items) {
-            if (!usable(item) || !isManaged(item)) {
-                continue;
-            }
-            Location location = item.getLocation();
-            if (item.getWorld().getUID().equals(key.getWorldUuid())
-                    && (location.getBlockX() >> 4) == key.getChunkX()
-                    && (location.getBlockZ() >> 4) == key.getChunkZ()) {
-                return true;
-            }
-        }
-        return false;
-    }
-
-    /** 判断实体是否带有逻辑数量或插件接管的悬浮显示。 */
+    /** 显示标记也需要参与重载、区块恢复和排空，但不代表额外数量。 */
     private boolean isManaged(Item item) {
         if (!usable(item)) {
             return false;
@@ -1961,28 +1963,41 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
     }
 
     /** dirty chunk 的就绪和过期时间。 */
-    static final class DirtyChunk {
+    protected static final class DirtyChunk {
         private final long readyAtMillis;
         private final long latestReadyAtMillis;
         private final long expiresAtMillis;
+        final int offset;
+        final boolean managedBefore;
+        final boolean rescan;
 
         /** 保存任务时间边界。 */
         DirtyChunk(long readyAtMillis, long expiresAtMillis) {
-            this(readyAtMillis, readyAtMillis, expiresAtMillis);
+            this(readyAtMillis, expiresAtMillis, 0, false, false);
         }
 
-        /** 保存合并后最早与最晚请求时间。 */
-        private DirtyChunk(long readyAtMillis, long latestReadyAtMillis, long expiresAtMillis) {
+        /** 续扫状态附在原有有界队列上，不单独创建区块索引。 */
+        DirtyChunk(long readyAtMillis, long expiresAtMillis, int offset, boolean managedBefore, boolean rescan) {
+            this(readyAtMillis, readyAtMillis, expiresAtMillis, offset, managedBefore, rescan);
+        }
+
+        /** 保存时间边界、已检查范围和是否需复查前半段。 */
+        private DirtyChunk(long readyAtMillis, long latestReadyAtMillis, long expiresAtMillis,
+                           int offset, boolean managedBefore, boolean rescan) {
             this.readyAtMillis = readyAtMillis;
             this.latestReadyAtMillis = latestReadyAtMillis;
             this.expiresAtMillis = expiresAtMillis;
+            this.offset = offset;
+            this.managedBefore = managedBefore;
+            this.rescan = rescan;
         }
 
         /** 合并重复请求，保留最早执行和最晚补排时间并延长有效期。 */
         DirtyChunk merge(DirtyChunk other) {
             return new DirtyChunk(Math.min(readyAtMillis, other.readyAtMillis),
                     Math.max(latestReadyAtMillis, other.latestReadyAtMillis),
-                    Math.max(expiresAtMillis, other.expiresAtMillis));
+                    Math.max(expiresAtMillis, other.expiresAtMillis), Math.max(offset, other.offset),
+                    managedBefore || other.managedBefore, rescan || other.rescan || offset != other.offset);
         }
 
         /** 判断本轮执行后是否仍有尚未到期的延迟请求。 */
@@ -1992,7 +2007,7 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
 
         /** 创建只包含最后一次延迟请求的补排条目。 */
         DirtyChunk followUp() {
-            return new DirtyChunk(latestReadyAtMillis, latestReadyAtMillis, expiresAtMillis);
+            return new DirtyChunk(latestReadyAtMillis, expiresAtMillis);
         }
 
         /** 返回最早可执行时间，供回归测试核对。 */
@@ -2003,18 +2018,6 @@ public abstract class AbstractModernItemStackingFeature implements ItemStackingF
         /** 返回最后一次延迟请求时间，供回归测试核对。 */
         long getLatestReadyAtMillis() {
             return latestReadyAtMillis;
-        }
-    }
-
-    /** 单轮物品收集结果及中心区块完整性。 */
-    private static final class ItemCollection {
-        private final List<Item> items;
-        private final boolean centerComplete;
-
-        /** 保存本轮物品列表和中心区块是否看完。 */
-        private ItemCollection(List<Item> items, boolean centerComplete) {
-            this.items = items;
-            this.centerComplete = centerComplete;
         }
     }
 

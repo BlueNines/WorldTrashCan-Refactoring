@@ -44,7 +44,7 @@ public final class FoliaItemStackingFeature extends AbstractModernItemStackingFe
 
     /** 把 chunk 提交到其 region，并只读取同一 region 拥有的相邻区块。 */
     @Override
-    protected boolean dispatchChunk(final StackingChunkKey key, long ignoredDeadlineNanos) {
+    protected boolean dispatchChunk(final StackingChunkKey key, final DirtyChunk work, long ignoredDeadlineNanos) {
         final World world = Bukkit.getWorld(key.getWorldUuid());
         if (world == null || !world.isChunkLoaded(key.getChunkX(), key.getChunkZ())) {
             return false;
@@ -56,7 +56,7 @@ public final class FoliaItemStackingFeature extends AbstractModernItemStackingFe
                         @Override
                         public void accept(ScheduledTask task) {
                             long deadline = System.nanoTime() + config().getTimeBudgetMicros() * 1000L;
-                            processChunk(world, key.getChunkX(), key.getChunkZ(), true, deadline);
+                            processChunk(world, key, work, true, deadline);
                         }
                     });
             return true;

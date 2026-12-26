@@ -7,6 +7,7 @@ import java.util.Map;
 
 /** 地面掉落物逻辑堆叠的类型化配置。 */
 public final class ItemStackingConfig {
+    public static final int DEFAULT_DISPLAY_MINIMUM = 2;
     private final boolean featureEnabled;
     private final int maxLogicalAmount;
     private final double horizontalRadius;
@@ -19,6 +20,7 @@ public final class ItemStackingConfig {
     private final int maxQueuedChunks;
     private final int queueTtlSeconds;
     private final boolean displayNameEnabled;
+    private final int displayMinimumAmount;
     private final String displayNameFormat;
     private final String displayNameLocale;
     private final Map<String, ItemRule> itemRules;
@@ -31,7 +33,7 @@ public final class ItemStackingConfig {
                               int queueTtlSeconds, boolean displayNameEnabled, String displayNameFormat) {
         this(true, maxLogicalAmount, horizontalRadius, verticalRadius, processIntervalTicks,
                 mergeDelayTicks, maxChunksPerRun, maxItemsPerChunk, timeBudgetMicros, maxQueuedChunks,
-                queueTtlSeconds, displayNameEnabled, displayNameFormat, "zh_CN",
+                queueTtlSeconds, displayNameEnabled, DEFAULT_DISPLAY_MINIMUM, displayNameFormat, "zh_CN",
                 Collections.<String, ItemRule>emptyMap());
     }
 
@@ -40,7 +42,7 @@ public final class ItemStackingConfig {
                                double verticalRadius, int processIntervalTicks, int mergeDelayTicks,
                                int maxChunksPerRun, int maxItemsPerChunk, int timeBudgetMicros,
                                int maxQueuedChunks, int queueTtlSeconds, boolean displayNameEnabled,
-                               String displayNameFormat, String displayNameLocale,
+                               int displayMinimumAmount, String displayNameFormat, String displayNameLocale,
                                Map<String, ItemRule> itemRules) {
         this.featureEnabled = featureEnabled;
         this.maxLogicalAmount = Math.max(2, maxLogicalAmount);
@@ -54,6 +56,7 @@ public final class ItemStackingConfig {
         this.maxQueuedChunks = clamp(maxQueuedChunks, 16, 100000);
         this.queueTtlSeconds = clamp(queueTtlSeconds, 1, 3600);
         this.displayNameEnabled = displayNameEnabled;
+        this.displayMinimumAmount = displayMinimumAmount;
         this.displayNameFormat = displayNameFormat == null || displayNameFormat.trim().isEmpty()
                 ? "&#38BDF8{name} &#64748Bx &#F5B82E{amount}" : displayNameFormat;
         this.displayNameLocale = normalizeLocale(displayNameLocale);
@@ -77,6 +80,7 @@ public final class ItemStackingConfig {
                 source.getInt("scheduler.max-queued-chunks", 4096),
                 source.getInt("scheduler.queue-ttl-seconds", 30),
                 source.getBoolean("display.custom-name.enabled", true),
+                readDisplayMinimum(source),
                 source.getString("display.custom-name.format",
                         "&#38BDF8{name} &#64748Bx &#F5B82E{amount}"),
                 source.getString("display.custom-name.locale", "zh_CN"),
@@ -87,9 +91,23 @@ public final class ItemStackingConfig {
     /** 创建功能关闭且不含逐物品规则的默认配置。 */
     public static ItemStackingConfig defaults() {
         return new ItemStackingConfig(false, 1024, 3.0D, 1.5D, 5, 10,
-                8, 256, 1500, 4096, 30, true,
+                8, 256, 1500, 4096, 30, true, DEFAULT_DISPLAY_MINIMUM,
                 "&#38BDF8{name} &#64748Bx &#F5B82E{amount}", "zh_CN",
                 Collections.<String, ItemRule>emptyMap());
+    }
+
+    /** 仅接受正整数，避免超大值截断后意外开启单件显示。 */
+    private static int readDisplayMinimum(ConfigurationSource source) {
+        String value = source.getString("display.custom-name.minimum-amount", null);
+        if (value != null) {
+            try {
+                int amount = Integer.parseInt(value.trim());
+                return amount > 0 ? amount : DEFAULT_DISPLAY_MINIMUM;
+            } catch (NumberFormatException ignored) {
+                return DEFAULT_DISPLAY_MINIMUM;
+            }
+        }
+        return DEFAULT_DISPLAY_MINIMUM;
     }
 
     /** 从 items 节点读取显式配置的 Material 规则。 */
@@ -185,6 +203,11 @@ public final class ItemStackingConfig {
     /** 判断是否显示逻辑数量悬浮名称。 */
     public boolean isDisplayNameEnabled() {
         return displayNameEnabled;
+    }
+
+    /** 返回单个地面实体显示名称所需的最少实际件数。 */
+    public int getDisplayMinimumAmount() {
+        return displayMinimumAmount;
     }
 
     /** 返回悬浮名称格式。 */

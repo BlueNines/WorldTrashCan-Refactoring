@@ -41,13 +41,13 @@ public final class PaperItemStackingFeature extends AbstractModernItemStackingFe
 
     /** 在当前主线程处理中心和已加载相邻区块。 */
     @Override
-    protected boolean dispatchChunk(StackingChunkKey key, long deadlineNanos) {
+    protected boolean dispatchChunk(StackingChunkKey key, DirtyChunk work, long deadlineNanos) {
         World world = Bukkit.getWorld(key.getWorldUuid());
         if (world == null || !world.isChunkLoaded(key.getChunkX(), key.getChunkZ())) {
             return false;
         }
         // 每个掉落物生成和区块加载都会标记自己的 chunk；这里只扫描中心 chunk，避免邻居扩扫耗尽合并预算。
-        processChunk(world, key.getChunkX(), key.getChunkZ(), false, deadlineNanos);
+        processChunk(world, key, work, false, deadlineNanos);
         return true;
     }
 

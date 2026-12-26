@@ -31,8 +31,23 @@ public final class ItemStackingConfigTest {
         assertEquals(4096, config.getMaxQueuedChunks());
         assertEquals(30, config.getQueueTtlSeconds());
         assertTrue(config.isDisplayNameEnabled());
+        assertEquals(2, config.getDisplayMinimumAmount());
         assertEquals("zh_CN", config.getDisplayNameLocale());
         assertTrue(config.getItemRules().isEmpty());
+    }
+
+    /** 显示阈值独立于堆叠上限，越界值和非整数按默认值处理。 */
+    @Test
+    public void displayMinimumIsAnIndependentPositiveInteger() {
+        MapConfigurationSource source = new MapConfigurationSource();
+        for (Object value : new Object[]{null, "", 0, -1, 2.7, false, "bad", 4294967297L}) {
+            source.put("display.custom-name.minimum-amount", value);
+            assertEquals(2, ItemStackingConfig.load(source).getDisplayMinimumAmount());
+        }
+        for (int value : new int[]{1, 65, Integer.MAX_VALUE}) {
+            source.put("display.custom-name.minimum-amount", value);
+            assertEquals(value, ItemStackingConfig.load(source).getDisplayMinimumAmount());
+        }
     }
 
     /** 极端配置必须被收敛，避免无限队列或单轮无界扫描。 */

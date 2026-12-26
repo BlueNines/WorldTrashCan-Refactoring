@@ -327,7 +327,7 @@ public final class ItemStackingTransactionTest {
         assertFalse(feature.isReserved(item.proxy()));
     }
 
-    /** 未超过一组的受管物品也需要清掉逻辑标记，再按原版实际余量结算。 */
+    /** 只有名称标记时不接管原版漏斗，下一次扫描按实际余量刷新。 */
     @Test
     public void smallManagedInventoryPickupUsesObservedRemainder() throws Exception {
         TestFeature feature = feature(1024);
@@ -338,10 +338,11 @@ public final class ItemStackingTransactionTest {
         feature.onInventoryPickup(event);
 
         assertFalse(event.isCancelled());
-        assertTrue(feature.isReserved(item.proxy()));
+        assertFalse(feature.isReserved(item.proxy()));
+        assertNull(feature.pendingPickupTask);
         assertTrue(world.spawnedItems().isEmpty());
         item.setPhysicalAmount(53);
-        feature.runPendingPickupTask();
+        scan(feature, item);
         assertEquals(53, feature.getAmount(item.proxy()));
         assertFalse(feature.isReserved(item.proxy()));
     }
@@ -969,6 +970,116 @@ public final class ItemStackingTransactionTest {
         assertTrue(world.spawnedItems().isEmpty());
     }
 
+    /** 直接丢出一组和分两次丢出采用相同门槛，重扫同样内容不重复写名称。 */
+    @Test
+    public void physicalDropsAreLabeledWithoutASecondEntity() throws Exception {
+        TestFeature feature = displayFeature(2);
+        for (int count : new int[]{1, 2, 32, 64}) {
+            FakeItem item = new FakeItem(count);
+            scan(feature, item);
+            scan(feature, item);
+            assertEquals(count > 1 ? "x" + count : null, item.name);
+            assertEquals(count > 1, item.visible);
+            assertEquals(count > 1 ? 1 : 0, item.nameWrites);
+            assertFalse(item.pdcValues.containsKey(FakeItem.key("stack_amount")));
+        }
+        FakeItem target = new FakeItem(1);
+        invokeMerge(feature, target.proxy(), new FakeItem(1).proxy());
+        assertEquals("x2", target.name);
+    }
+
+    /** 原版部分拾取不改变物主、事件或堆叠数量；低于门槛时恢复原实体名称。 */
+    @Test
+    public void nativePartialPickupRestoresOriginalDisplay() throws Exception {
+        TestFeature feature = displayFeature(2);
+        FakeItem item = new FakeItem(64);
+        item.name = "原名称";
+        scan(feature, item);
+        org.bukkit.entity.Player player = (org.bukkit.entity.Player) Proxy.newProxyInstance(
+                getClass().getClassLoader(), new Class<?>[]{org.bukkit.entity.Player.class},
+                (proxy, method, arguments) -> defaultValue(method.getReturnType()));
+        EntityPickupItemEvent event = new EntityPickupItemEvent(player, item.proxy(), 1);
+        feature.onEntityPickup(event);
+        assertFalse(event.isCancelled());
+        feature.onEntityPickupMonitor(event);
+        assertFalse(feature.isReserved(item.proxy()));
+        item.setPhysicalAmount(1);
+        scan(feature, item);
+        assertEquals("原名称", item.name);
+        assertFalse(item.visible);
+        assertTrue(item.pdcValues.isEmpty());
+    }
+
+    /** 1、65 两种门槛与第三方实体标记保护。 */
+    @Test
+    public void thresholdAndForeignDataAreRespected() throws Exception {
+        TestFeature one = displayFeature(1);
+        FakeItem single = new FakeItem(1);
+        scan(one, single);
+        assertEquals("x1", single.name);
+        TestFeature large = displayFeature(65);
+        FakeItem target = new FakeItem(64);
+        scan(large, target);
+        assertNull(target.name);
+        invokeMerge(large, target.proxy(), new FakeItem(1).proxy());
+        assertEquals("x65", target.name);
+        assertTrue(large.setRemaining(target.proxy(), 65, 64));
+        assertNull(target.name);
+        FakeItem foreign = new FakeItem(64);
+        foreign.pdcValues.put(new NamespacedKey("other", "marker"), 1);
+        scan(one, foreign);
+        assertNull(foreign.name);
+    }
+
+    /** 严格限制每轮一件时，连续三轮也必须覆盖最后一个掉落物。 */
+    @Test
+    public void smallBatchesResumeAfterBudgetAndKeepNewRequests() throws Exception {
+        TestFeature feature = displayFeature(2, 1);
+        FakeItem first = new FakeItem(64);
+        FakeItem single = new FakeItem(1);
+        FakeItem last = new FakeItem(3);
+        Item[] items = {first.proxy(), single.proxy(), last.proxy()};
+        assertEquals(0, feature.new ScanBatch(0L).scan(items, 0));
+        int next = feature.new ScanBatch(Long.MAX_VALUE).scan(items, 0);
+        assertEquals(1, next);
+        assertEquals("x64", first.name);
+        assertNull(last.name);
+        AbstractModernItemStackingFeature.DirtyChunk resume =
+                new AbstractModernItemStackingFeature.DirtyChunk(10L, 1000L, next, true, false);
+        AbstractModernItemStackingFeature.DirtyChunk fresh =
+                new AbstractModernItemStackingFeature.DirtyChunk(15L, 1000L);
+        assertTrue(resume.merge(fresh).rescan);
+        assertTrue(fresh.merge(resume).managedBefore);
+        next = feature.new ScanBatch(Long.MAX_VALUE).scan(items, fresh.merge(resume).offset);
+        assertEquals(2, next);
+        assertEquals(3, feature.new ScanBatch(Long.MAX_VALUE).scan(items, next));
+        assertNull(single.name);
+        assertEquals("x3", last.name);
+        assertEquals(1, first.nameWrites);
+    }
+
+    /** 使用默认单轮上限。 */
+    private TestFeature displayFeature(int minimum) throws Exception {
+        return displayFeature(minimum, 256);
+    }
+
+    /** 只启用数量模板以隔离语言资源差异。 */
+    private TestFeature displayFeature(int minimum, int limit) throws Exception {
+        YamlConfiguration yaml = new YamlConfiguration();
+        yaml.set("enabled", true);
+        yaml.set("scheduler.merge-delay-ticks", 0);
+        yaml.set("scheduler.max-items-per-chunk", limit);
+        yaml.set("display.custom-name.minimum-amount", minimum);
+        yaml.set("display.custom-name.format", "x{amount}");
+        return new TestFeature(pluginProxy(temporaryFolder.newFolder()),
+                ItemStackingConfig.load(new BukkitConfigurationSource(yaml)));
+    }
+
+    /** 通过生产分组入口处理没有合并对象的掉落物。 */
+    private void scan(TestFeature feature, FakeItem item) throws Exception {
+        feature.new ScanBatch(Long.MAX_VALUE).scan(new Item[]{item.proxy()}, 0);
+    }
+
     /** 创建只覆盖拾取事件构造所需方法的生物实体代理。 */
     private static LivingEntity livingEntityProxy() {
         return (LivingEntity) Proxy.newProxyInstance(
@@ -1120,7 +1231,7 @@ public final class ItemStackingTransactionTest {
 
         /** 测试不分派区块任务。 */
         @Override
-        protected boolean dispatchChunk(StackingChunkKey key, long deadlineNanos) {
+        protected boolean dispatchChunk(StackingChunkKey key, DirtyChunk work, long deadlineNanos) {
             return false;
         }
 
@@ -1229,6 +1340,9 @@ public final class ItemStackingTransactionTest {
         private final UUID uniqueId = UUID.randomUUID();
         private final Item proxy;
         private ItemStack stack;
+        private String name;
+        private boolean visible;
+        private int nameWrites;
         private boolean valid = true;
         private boolean dead;
         private boolean removalSucceeds = true;
@@ -1311,10 +1425,22 @@ public final class ItemStackingTransactionTest {
             if ("getLocation".equals(name)) {
                 return new Location(world, 0D, 64D, 0D);
             }
-            if ("getOwner".equals(name) || "getCustomName".equals(name)) {
+            if ("getCustomName".equals(name)) {
+                return this.name;
+            }
+            if ("setCustomName".equals(name)) {
+                this.name = (String) arguments[0];
+                nameWrites++;
                 return null;
             }
-            if ("isCustomNameVisible".equals(name) || "hasMetadata".equals(name)) {
+            if ("setCustomNameVisible".equals(name)) {
+                visible = (Boolean) arguments[0];
+                return null;
+            }
+            if ("isCustomNameVisible".equals(name)) {
+                return visible;
+            }
+            if ("hasMetadata".equals(name)) {
                 return Boolean.FALSE;
             }
             if ("remove".equals(name)) {
